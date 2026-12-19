@@ -10,15 +10,32 @@ const fs = require('fs');
 const path = require('path');
 const pino = require('pino');
 const QRCode = require('qrcode');
-const baileys = require('@whiskeysockets/baileys');
-const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    DisconnectReason,
-    fetchLatestBaileysVersion,
-    fetchLatestWaWebVersion,
-    jidNormalizedUser
-} = baileys;
+
+// Baileys v7+ is pure ESM — load cleanly via dynamic import() so server.js works on Node 20/22/24
+let baileysPkg = null;
+let makeWASocket = null;
+let useMultiFileAuthState = null;
+let DisconnectReason = { loggedOut: 401, connectionReplaced: 440, badSession: 500 };
+let fetchLatestBaileysVersion = null;
+let fetchLatestWaWebVersion = null;
+let jidNormalizedUser = null;
+let installedBaileysVersion = '';
+
+async function loadBaileys() {
+    if (baileysPkg) return baileysPkg;
+    baileysPkg = await import('@whiskeysockets/baileys');
+    makeWASocket = baileysPkg.default || baileysPkg.makeWASocket;
+    useMultiFileAuthState = baileysPkg.useMultiFileAuthState;
+    DisconnectReason = baileysPkg.DisconnectReason || DisconnectReason;
+    fetchLatestBaileysVersion = baileysPkg.fetchLatestBaileysVersion;
+    fetchLatestWaWebVersion = baileysPkg.fetchLatestWaWebVersion;
+    jidNormalizedUser = baileysPkg.jidNormalizedUser;
+    try {
+        const pkgJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'node_modules', '@whiskeysockets', 'baileys', 'package.json'), 'utf8'));
+        installedBaileysVersion = pkgJson.version || '';
+    } catch (e) {}
+    return baileysPkg;
+}
 
 const PORT = parseInt(process.env.PORT || '3850', 10);
 const BIND_HOST = '0.0.0.0';
@@ -477,6 +494,7 @@ async function startWhatsAppConnection() {
     if (isReconnecting) return;
     isReconnecting = true;
     try {
+        await loadBaileys();
         if (!fs.existsSync(AUTH_DIR)) {
             fs.mkdirSync(AUTH_DIR, { recursive: true });
         }
@@ -493,12 +511,11 @@ async function startWhatsAppConnection() {
 
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
         const version = await resolveLatestWhatsAppVersion();
-        console.log('📡 Connecting WhatsApp Multi-Device using Web Protocol v' + version.join('.'));
+        console.log(`📡 Connecting WhatsApp Multi-Device (Baileys ${installedBaileysVersion || 'v7'}) using Web Protocol v${version.join('.')}`);
 
         const newSock = makeWASocket({
             version,
             auth: state,
-            printQRInTerminal: true,
             logger: pino({ level: 'silent' }),
             browser: ['The Smart School Portal', 'Chrome', '124.0.0'],
             syncFullHistory: false,
@@ -748,11 +765,12 @@ const server = http.createServer(async (req, res) => {
             stuck_1tick: stuckCount,
             queue_depth: sendQueueDepth,
             wa_version: activeWaVersion,
+            baileys_version: installedBaileysVersion,
             restore_status: lastRestoreStatus,
             last_disconnect_code: lastDisconnectCode,
             last_disconnect_reason: lastDisconnectReason,
             reconnect_attempts: reconnectAttempts,
-            gateway_version: '2.7-wa-version-fix',
+            gateway_version: '2.8-baileys-v7-lid',
             status_msg: statusMsg
         });
     }
@@ -1101,13 +1119,18 @@ const server = http.createServer(async (req, res) => {
                             if (!sock || connectionState !== 'authorized') {
                                 await recycleSocketAndWait(10000);
                             }
-                            sentResult = await withTimeout(sock.sendMessage(targetJid, contentPayload), 28000, 'sendMessage');
-                            verifiedSessionJids.add(targetJid);
+                            const sendJid = (attempt === 2 && !targetJid.endsWith('@s.whatsapp.net'))
+                                ? (digits + '@s.whatsapp.net')
+                                : targetJid;
+                            sentResult = await withTimeout(sock.sendMessage(sendJid, contentPayload), 28000, 'sendMessage');
+                            verifiedSessionJids.add(sendJid);
                             lastSendErr = null;
                             break;
                         } catch (sendErr) {
                             lastSendErr = sendErr;
-                            console.warn(`Send attempt ${attempt} error (${sendErr.message}) — recycling socket...`);
+                            console.warn(`Send attempt ${attempt} error (${sendErr.message}) for ${targetJid} — purging session & retrying...`);
+                            purgeStaleSessionFiles(digits);
+                            verifiedSessionJids.delete(targetJid);
                             if (attempt === 1) {
                                 await recycleSocketAndWait(10000);
                             }

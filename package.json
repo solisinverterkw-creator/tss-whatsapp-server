@@ -3,8 +3,11 @@
   "version": "1.0.0",
   "description": "100% Free Unlimited WhatsApp Result Card (Image & PDF) Auto-Sender for The Smart School",
   "main": "server.js",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.24",
+    "@whiskeysockets/baileys": "^7.2.4",
     "pino": "^9.5.0",
     "qrcode": "^1.5.4"
   }
