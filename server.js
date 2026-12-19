@@ -150,7 +150,7 @@ function httpsRequestJson(urlStr, method = 'GET', bodyObj = null, timeoutMs = 45
             const u = new URL(urlStr);
             const payload = bodyObj ? Buffer.from(JSON.stringify(bodyObj), 'utf8') : null;
             const headers = {
-                'User-Agent': 'TSS-WhatsApp-Gateway/2.4 (PermanentSession)',
+                'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                 'Accept': 'application/json'
             };
             if (payload) {
@@ -194,6 +194,12 @@ function httpsRequestJson(urlStr, method = 'GET', bodyObj = null, timeoutMs = 45
 
 let phoneUnlinkedByUser = false;
 let consecutiveLoggedOutCount = 0;
+let lastRestoreAttemptAt = 0;
+let lastRestoreStatus = 'not_attempted';
+let lastDisconnectCode = 0;
+let lastDisconnectReason = '';
+let activeWaVersion = '';
+let reconnectAttempts = 0;
 
 /**
  * Verify that local creds.json actually contains a linked WhatsApp account (me.id),
@@ -225,36 +231,51 @@ function writeAuthFilesToDisk(filesObj) {
     return count;
 }
 
-async function restoreSessionFromHostinger() {
+async function restoreSessionFromHostinger(force = false) {
     if (phoneUnlinkedByUser) return false;
     try {
         if (!fs.existsSync(AUTH_DIR)) {
             fs.mkdirSync(AUTH_DIR, { recursive: true });
         }
         if (hasValidLinkedCreds()) {
+            lastRestoreStatus = 'local_valid';
             return true;
         }
+        // Throttle portal restore retries to once every 3 minutes so reconnects NEVER hang for 135s!
+        const now = Date.now();
+        if (!force && lastRestoreAttemptAt > 0 && (now - lastRestoreAttemptAt) < 3 * 60 * 1000) {
+            return false;
+        }
+        lastRestoreAttemptAt = now;
+
         // Remove any blank/unlinked creds.json so it never blocks restoring real linked credentials
         try {
             const credsPath = path.join(AUTH_DIR, 'creds.json');
             if (fs.existsSync(credsPath)) fs.unlinkSync(credsPath);
         } catch (e) {}
 
-        for (let attempt = 1; attempt <= 3; attempt++) {
-            console.log(`🔄 [Attempt ${attempt}/3] Restoring permanent WhatsApp QR session from School Portal...`);
-            const res = await httpsRequestJson(`${PORTAL_SYNC_URL}?action=wa_session_restore&sync_key=${SYNC_KEY}`, 'GET', null, 45000);
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            console.log(`🔄 [Attempt ${attempt}/2] Restoring permanent WhatsApp QR session from School Portal...`);
+            const res = await httpsRequestJson(`${PORTAL_SYNC_URL}?action=wa_session_restore&sync_key=${SYNC_KEY}`, 'GET', null, 12000);
             if (res && res.ok && res.files && typeof res.files === 'object' && res.files['creds.json']) {
                 const count = writeAuthFilesToDisk(res.files);
                 if (count > 0 && hasValidLinkedCreds()) {
+                    lastRestoreStatus = `restored_${count}_files`;
                     console.log(`✅ Permanent WhatsApp QR session restored (${count} files) — NO QR re-scan needed!`);
                     return true;
                 }
             }
-            if (attempt < 3) {
-                await new Promise(r => setTimeout(r, 2500));
+            if (res && res.ok === false) {
+                lastRestoreStatus = 'portal_no_backup';
+                break; // Portal confirmed no saved backup; immediately proceed to generate fresh QR!
+            }
+            lastRestoreStatus = 'portal_unreachable';
+            if (attempt < 2) {
+                await new Promise(r => setTimeout(r, 1500));
             }
         }
     } catch (e) {
+        lastRestoreStatus = 'error:' + e.message;
         console.error('Session restore warning:', e.message);
     }
     return false;
@@ -388,28 +409,43 @@ function recordAndPushReceipt(msgId, remoteJid, newStatus, errorReason = '') {
 }
 
 let cachedWaVersion = null;
-async function resolveLatestWhatsAppVersion() {
-    if (cachedWaVersion) return cachedWaVersion;
+let cachedWaVersionAt = 0;
+const WA_VERSION_TTL_MS = 6 * 3600 * 1000;
+
+async function resolveLatestWhatsAppVersion(forceRefresh = false) {
+    if (!forceRefresh && cachedWaVersion && (Date.now() - cachedWaVersionAt) < WA_VERSION_TTL_MS) {
+        return cachedWaVersion;
+    }
     if (typeof fetchLatestWaWebVersion === 'function') {
         try {
-            const waWeb = await withTimeout(fetchLatestWaWebVersion({}), 5000, 'fetchWaWebVersion');
+            const waWeb = await withTimeout(fetchLatestWaWebVersion({}), 10000, 'fetchWaWebVersion');
             if (waWeb && Array.isArray(waWeb.version) && waWeb.version.length === 3) {
                 cachedWaVersion = waWeb.version;
+                cachedWaVersionAt = Date.now();
+                activeWaVersion = cachedWaVersion.join('.');
                 return cachedWaVersion;
             }
-        } catch (e) {}
+        } catch (e) {
+            console.warn('fetchLatestWaWebVersion warning:', e.message);
+        }
     }
     if (typeof fetchLatestBaileysVersion === 'function') {
         try {
-            const bVer = await withTimeout(fetchLatestBaileysVersion(), 5000, 'fetchBaileysVersion');
+            const bVer = await withTimeout(fetchLatestBaileysVersion(), 10000, 'fetchBaileysVersion');
             if (bVer && Array.isArray(bVer.version) && bVer.version.length === 3) {
                 cachedWaVersion = bVer.version;
+                cachedWaVersionAt = Date.now();
+                activeWaVersion = cachedWaVersion.join('.');
                 return cachedWaVersion;
             }
-        } catch (e) {}
+        } catch (e) {
+            console.warn('fetchLatestBaileysVersion warning:', e.message);
+        }
     }
-    cachedWaVersion = [2, 3000, 1052519418];
-    return cachedWaVersion;
+    // Updated fallback protocol version (never permanently cached so next reconnect re-fetches live version)
+    const fallbackVer = [2, 3000, 1059969958];
+    activeWaVersion = fallbackVer.join('.') + ' (fallback)';
+    return fallbackVer;
 }
 
 let bootClearedRatchets = false;
@@ -504,6 +540,9 @@ async function startWhatsAppConnection() {
 
             if (qr) {
                 connectionState = 'qr_ready';
+                reconnectAttempts = 0;
+                lastDisconnectCode = 0;
+                lastDisconnectReason = '';
                 try {
                     latestQrDataUrl = await QRCode.toDataURL(qr, { width: 260, margin: 1 });
                     console.log('📱 [QR READY] Scan the QR Code inside your School Portal!');
@@ -513,10 +552,13 @@ async function startWhatsAppConnection() {
             if (connection === 'open') {
                 phoneUnlinkedByUser = false;
                 consecutiveLoggedOutCount = 0;
+                reconnectAttempts = 0;
+                lastDisconnectCode = 0;
+                lastDisconnectReason = '';
                 connectionState = 'authorized';
                 latestQrDataUrl = '';
                 connectedNumber = (newSock.user && newSock.user.id) ? newSock.user.id.split(':')[0] : 'Connected';
-                console.log('✅ [WHATSAPP CONNECTED PERMANENTLY] Number:', connectedNumber, '— v2.4 Ready!');
+                console.log('✅ [WHATSAPP CONNECTED PERMANENTLY] Number:', connectedNumber, '— v2.6 Ready!');
                 try {
                     await newSock.uploadPreKeysToServerIfRequired();
                 } catch (e) {}
@@ -524,12 +566,22 @@ async function startWhatsAppConnection() {
             }
 
             if (connection === 'close') {
-                const statusCode = lastDisconnect?.error?.output?.statusCode;
+                const statusCode = Number(lastDisconnect?.error?.output?.statusCode || 0);
+                const errMsg = String(lastDisconnect?.error?.message || lastDisconnect?.error?.output?.payload?.message || '');
                 const isExplicitLogout = statusCode === DisconnectReason.loggedOut;
                 const isReplaced = statusCode === DisconnectReason.connectionReplaced;
-                console.log('⚠️ Connection closed. Status:', statusCode, 'Replaced:', isReplaced, 'LoggedOut:', isExplicitLogout);
+                lastDisconnectCode = statusCode;
+                lastDisconnectReason = errMsg || (statusCode ? `HTTP/WS ${statusCode}` : 'Connection closed');
+                reconnectAttempts++;
+                console.log('⚠️ Connection closed. Status:', statusCode, 'Reason:', lastDisconnectReason, 'Replaced:', isReplaced, 'LoggedOut:', isExplicitLogout);
                 connectionState = 'disconnected';
                 latestQrDataUrl = '';
+
+                // Force-refresh WhatsApp Web protocol version whenever WhatsApp rejects handshake (405) or disconnects
+                if (!statusCode || statusCode === 405 || statusCode === 408 || statusCode === 428 || statusCode >= 500) {
+                    cachedWaVersion = null;
+                    cachedWaVersionAt = 0;
+                }
 
                 if (isExplicitLogout) {
                     consecutiveLoggedOutCount++;
@@ -544,8 +596,10 @@ async function startWhatsAppConnection() {
                     purgeStaleSessionFiles();
                 }
 
-                // Wait 6s on 440 (Render zero-downtime deploy overlap) so retiring container exits cleanly without kicking new container
-                const retryDelayMs = isReplaced ? 6000 : 1800;
+                // Progressive backoff so WhatsApp never rate-limits reconnects; 6s on 440 deploy overlap
+                const retryDelayMs = isReplaced
+                    ? 6000
+                    : Math.min(15000, 2000 * Math.min(reconnectAttempts, 6));
                 setTimeout(() => {
                     if (sock === newSock) {
                         isReconnecting = false;
@@ -645,6 +699,20 @@ const server = http.createServer(async (req, res) => {
         for (const v of receiptStore.values()) {
             if (v && v.status === 'sent_server') stuckCount++;
         }
+        let statusMsg = '';
+        if (connectionState === 'authorized') {
+            statusMsg = `✅ Permanent WhatsApp Connected (${connectedNumber})! Ready 24/7 — Smooth One-Go Queue Active!`;
+        } else if (latestQrDataUrl) {
+            statusMsg = '📱 Scan this QR Code ONCE from your Phone WhatsApp (Linked Devices -> Link a Device) — stays permanently saved!';
+        } else if (lastDisconnectCode === 405) {
+            statusMsg = `⚠️ WhatsApp rejected protocol version (${activeWaVersion}, HTTP 405) — auto-refreshing WA Web version, retry in 5s...`;
+        } else if (lastDisconnectCode === 401 || phoneUnlinkedByUser) {
+            statusMsg = '⚠️ WhatsApp session was logged out / unlinked on phone (401) — generating fresh QR code, refresh in 3s...';
+        } else if (lastDisconnectCode > 0) {
+            statusMsg = `⚠️ WhatsApp reconnecting (Code ${lastDisconnectCode}: ${lastDisconnectReason}) — wait 5s or click Check Connection...`;
+        } else {
+            statusMsg = '⏳ Connecting WhatsApp session, please wait 3 seconds...';
+        }
         return sendJson(res, 200, {
             ok: true,
             connected: connectionState === 'authorized',
@@ -656,12 +724,13 @@ const server = http.createServer(async (req, res) => {
             receipts_tracked: receiptStore.size,
             stuck_1tick: stuckCount,
             queue_depth: sendQueueDepth,
-            gateway_version: '2.5-onego-queue',
-            status_msg: connectionState === 'authorized'
-                ? `✅ Permanent WhatsApp Connected (${connectedNumber})! Ready 24/7 — Smooth One-Go Queue Active!`
-                : (latestQrDataUrl
-                    ? '📱 Scan this QR Code ONCE from your Phone WhatsApp (Linked Devices -> Link a Device) — stays permanently saved!'
-                    : '⏳ Restoring saved WhatsApp session, please wait 3 seconds...')
+            wa_version: activeWaVersion,
+            restore_status: lastRestoreStatus,
+            last_disconnect_code: lastDisconnectCode,
+            last_disconnect_reason: lastDisconnectReason,
+            reconnect_attempts: reconnectAttempts,
+            gateway_version: '2.6-self-heal',
+            status_msg: statusMsg
         });
     }
 
