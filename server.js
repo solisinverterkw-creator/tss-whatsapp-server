@@ -411,15 +411,23 @@ function recordAndPushReceipt(msgId, remoteJid, newStatus, errorReason = '') {
 let cachedWaVersion = null;
 let cachedWaVersionAt = 0;
 const WA_VERSION_TTL_MS = 6 * 3600 * 1000;
+const MIN_VALID_WA_BUILD = 1058000000;
+const VERIFIED_FALLBACK_WA_VERSION = [2, 3000, 1059969958];
+
+function isFreshWaVersion(ver) {
+    return Array.isArray(ver) && ver.length === 3 && Number(ver[0]) >= 2 && Number(ver[2]) >= MIN_VALID_WA_BUILD;
+}
 
 async function resolveLatestWhatsAppVersion(forceRefresh = false) {
-    if (!forceRefresh && cachedWaVersion && (Date.now() - cachedWaVersionAt) < WA_VERSION_TTL_MS) {
+    if (!forceRefresh && cachedWaVersion && isFreshWaVersion(cachedWaVersion) && (Date.now() - cachedWaVersionAt) < WA_VERSION_TTL_MS) {
         return cachedWaVersion;
     }
+
+    // Source 1: Live WhatsApp Web sw.js via Baileys (STRICTLY require isLatest === true so stale internal fallbacks like 1043857760 are rejected!)
     if (typeof fetchLatestWaWebVersion === 'function') {
         try {
             const waWeb = await withTimeout(fetchLatestWaWebVersion({}), 10000, 'fetchWaWebVersion');
-            if (waWeb && Array.isArray(waWeb.version) && waWeb.version.length === 3) {
+            if (waWeb && waWeb.isLatest === true && isFreshWaVersion(waWeb.version)) {
                 cachedWaVersion = waWeb.version;
                 cachedWaVersionAt = Date.now();
                 activeWaVersion = cachedWaVersion.join('.');
@@ -429,10 +437,25 @@ async function resolveLatestWhatsAppVersion(forceRefresh = false) {
             console.warn('fetchLatestWaWebVersion warning:', e.message);
         }
     }
+
+    // Source 2: Official Baileys live version manifest on GitHub (always reachable from Render cloud IPs)
+    try {
+        const ghVer = await httpsRequestJson('https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/baileys-version.json', 'GET', null, 10000);
+        if (ghVer && isFreshWaVersion(ghVer.version)) {
+            cachedWaVersion = ghVer.version;
+            cachedWaVersionAt = Date.now();
+            activeWaVersion = cachedWaVersion.join('.') + ' (github)';
+            return cachedWaVersion;
+        }
+    } catch (e) {
+        console.warn('GitHub baileys-version.json warning:', e.message);
+    }
+
+    // Source 3: Baileys built-in fetchLatestBaileysVersion (only if isLatest === true)
     if (typeof fetchLatestBaileysVersion === 'function') {
         try {
             const bVer = await withTimeout(fetchLatestBaileysVersion(), 10000, 'fetchBaileysVersion');
-            if (bVer && Array.isArray(bVer.version) && bVer.version.length === 3) {
+            if (bVer && bVer.isLatest === true && isFreshWaVersion(bVer.version)) {
                 cachedWaVersion = bVer.version;
                 cachedWaVersionAt = Date.now();
                 activeWaVersion = cachedWaVersion.join('.');
@@ -442,10 +465,10 @@ async function resolveLatestWhatsAppVersion(forceRefresh = false) {
             console.warn('fetchLatestBaileysVersion warning:', e.message);
         }
     }
-    // Updated fallback protocol version (never permanently cached so next reconnect re-fetches live version)
-    const fallbackVer = [2, 3000, 1059969958];
-    activeWaVersion = fallbackVer.join('.') + ' (fallback)';
-    return fallbackVer;
+
+    // Source 4: Verified live WhatsApp Web version fallback
+    activeWaVersion = VERIFIED_FALLBACK_WA_VERSION.join('.') + ' (verified-fallback)';
+    return VERIFIED_FALLBACK_WA_VERSION;
 }
 
 let bootClearedRatchets = false;
@@ -729,7 +752,7 @@ const server = http.createServer(async (req, res) => {
             last_disconnect_code: lastDisconnectCode,
             last_disconnect_reason: lastDisconnectReason,
             reconnect_attempts: reconnectAttempts,
-            gateway_version: '2.6-self-heal',
+            gateway_version: '2.7-wa-version-fix',
             status_msg: statusMsg
         });
     }
